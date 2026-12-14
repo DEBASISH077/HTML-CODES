@@ -1,32 +1,129 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>FORMS</title>
-</head>
-<body>
-    <form action="submit.html" method="get">
-        <label for="FirstName"> First Name: </label>
-        <input type="text"
-        name="FirstName"
-        placeholder="First Name"
-        required >
-        <label for="LastName"> Last Name: </label>
-        <input type="text"
-        name="LastName"
-        placeholder="Last Name"
-        required >
-        <label for="add"> Address: </label>
-        <textarea name="add"></textarea>
-        <label for="age"> Age: </label>
-        <select id="age">
-        <option value="11-20">11-20</option>
-        <option value="21-30">21-30</option>
-        <option value="31-40">31-40</option>
-        <option value="41-40">41-50</option>
-        </select>
-        <input type="submit" value="Submit">
-        </form>
-</body>
-</html>
+from pathlib import Path
+from typing import Literal
+import re
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import tool
+from langchain.agents import create_agent
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.types import Command, interrupt
+
+load_dotenv()
+
+# 1. Model, router, and shared graph state
+model = ChatAnthropic(model="claude-sonnet-4-5", temperature=0)
+
+
+class Route(BaseModel):
+    target: Literal["faq", "refund", "other"] = Field(
+        description="Choose 'faq' for policy questions, 'refund' to request a refund, or 'other'."
+    )
+
+
+class SupportState(MessagesState):
+    intent: str
+
+
+router = model.with_structured_output(Route)
+
+# 2. FAQ search tool and agent
+FAQ_PATH = Path("data/support_faq.txt")
+
+
+@tool
+def search_faq(query: str) -> str:
+    """Search the support FAQ file for paragraphs matching the query."""
+    if not FAQ_PATH.exists():
+        return "FAQ file not found."
+
+    query_words = set(re.findall(r"\w+", query.lower()))
+    paragraphs = [p.strip() for p in FAQ_PATH.read_text(encoding="utf-8").split("\n\n") if p.strip()]
+
+    # Rank paragraphs by how many words they share with the query
+    scored = []
+    for paragraph in paragraphs:
+        overlap = len(query_words & set(re.findall(r"\w+", paragraph.lower())))
+        if overlap > 0:
+            scored.append((overlap, paragraph))
+
+    scored.sort(reverse=True)
+    return "\n\n".join(p for _, p in scored[:2]) or "No relevant FAQ information was found."
+
+
+faq_agent = create_agent(
+    model=model,
+    tools=[search_faq],
+    system_prompt=(
+        "You are a customer support FAQ assistant. Use search_faq to find answers. "
+        "Answer using only the retrieved info, or say clearly if it is unavailable."
+    ),
+)
+
+# 3. Graph nodes
+def classify(state: SupportState) -> Command[Literal["faq", "refund", "other"]]:
+    user_msg = state["messages"][-1].content
+    target = router.invoke(user_msg).target
+    print("Detected Intent:", target)
+    return Command(update={"intent": target}, goto=target)
+
+
+def refund_node(state: SupportState):
+    user_msg = state["messages"][-1].content
+    draft = model.invoke(
+        f"Create a short refund request note for: {user_msg}. "
+        "Do not claim a refund has already been issued."
+    )
+    print(f"\nRefund Draft:\n{draft.content}")
+
+    # Pause execution until a human approves or rejects
+    approval = interrupt({"question": "Approve this refund request?", "draft": draft.content})
+    approved = str(approval).strip().lower() in {"yes", "approve", "approved"}
+
+    reply = (
+        "Your refund request has been approved."
+        if approved
+        else "Your refund request was not approved."
+    )
+    print(f"\n{reply}")
+    return {"messages": [AIMessage(content=reply)]}
+
+
+def fallback_node(state: SupportState):
+    return {
+        "messages": [
+            AIMessage(content="I can help with FAQs and refund requests. Please explain what you need.")
+        ]
+    }
+
+# 4. Build and compile the graph
+builder = StateGraph(SupportState)
+builder.add_node("classify", classify)
+builder.add_node("faq", faq_agent)
+builder.add_node("refund", refund_node)
+builder.add_node("other", fallback_node)
+
+builder.add_edge(START, "classify")
+for node in ("faq", "refund", "other"):
+    builder.add_edge(node, END)
+
+graph = builder.compile(checkpointer=InMemorySaver())
+
+# 5. Run a 2-turn conversation on the same thread
+config = {"configurable": {"thread_id": "customer-001"}}
+
+
+def run_step(title: str, payload):
+    print(f"\n=== {title} ===")
+    for update in graph.stream(payload, config, stream_mode="updates"):
+        print("PROGRESS:", update)
+
+
+run_step("TURN 1: FAQ", {"messages": [HumanMessage(content="What is your refund policy?")]})
+run_step("TURN 2: REFUND", {"messages": [HumanMessage(content="I purchased a product and want a refund.")]})
+
+decision = input("\nEnter yes to approve or no to reject: ")
+run_step("RESUMING GRAPH", Command(resume=decision))
